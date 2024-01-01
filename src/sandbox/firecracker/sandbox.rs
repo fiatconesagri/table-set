@@ -1571,9 +1571,9 @@ impl FirecrackerSandbox {
         }
 
         // ── Allocate network slot and create network infrastructure ──
-        let slot = self.allocate_network_slot()?;
-        slot.set_egress_policy(config.common.network_policy.as_ref())
-            .context("Failed to configure sandbox egress policy")?;
+        let slot = self
+            .allocate_network_slot(config.common.network_policy.clone())
+            .await?;
         let interaction_ip = slot.host_interaction_ip;
         let netns = slot.namespace_path();
         // Add IP configuration to boot args for the VM.
@@ -1676,16 +1676,22 @@ impl FirecrackerSandbox {
         // ── Network + Firecracker spawn (a warm Firecracker already has both) ──
         let needs_socket_wait = self.resources.network_slot.is_none();
         if needs_socket_wait {
-            let netns = self.allocate_network_slot()?.namespace_path();
+            let netns = self.allocate_network_slot(None).await?.namespace_path();
             self.spawn_firecracker(&config.common, &netns).await?;
         }
         let slot = self
             .resources
             .network_slot
-            .as_mut()
+            .take()
             .expect("network slot comes from the warm pool or was just allocated");
-        slot.set_egress_policy(config.common.network_policy.as_ref())
-            .context("Failed to configure sandbox egress policy for resume")?;
+        // The slot goes back into the resources before the policy result is
+        // checked: Firecracker runs inside its namespace, so a failed start
+        // must still release it through `stop()` or `Drop`.
+        let (slot, policy_result) = NetworkManager::global()
+            .configure(slot, config.common.network_policy.clone())
+            .await;
+        let slot = self.resources.network_slot.insert(slot);
+        policy_result.context("Failed to configure sandbox egress policy for resume")?;
         let interaction_ip = slot.host_interaction_ip;
         let netns = slot.namespace_path();
 
@@ -1794,13 +1800,13 @@ impl FirecrackerSandbox {
         }
     }
 
-    /// Allocate a network slot, storing it before any fallible setup so that
-    /// `stop()` or `Drop` releases it.
-    fn allocate_network_slot(&mut self) -> Result<&mut Slot> {
-        let slot = NetworkManager::global()
-            .allocate_any()
-            .context("Failed to allocate network slot")?;
-        debug!(slot = slot.idx, "allocated network slot");
+    /// Allocate a network slot with the sandbox's egress policy applied and
+    /// store it so that `stop()` or `Drop` releases it.
+    async fn allocate_network_slot(
+        &mut self,
+        policy: Option<SandboxNetworkPolicy>,
+    ) -> Result<&mut Slot> {
+        let slot = NetworkManager::global().allocate_configured(policy).await?;
         Ok(self.resources.network_slot.insert(slot))
     }
 
