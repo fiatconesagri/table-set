@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 #[cfg(test)]
 use index_set::BitSet;
 use index_set::{slot_count, AtomicBitSet, SharedBitSet};
@@ -15,7 +15,9 @@ use warm_pool::{PoolConfig, PoolMaintenanceAction, WarmPool};
 
 use super::egress_proxy::EgressProxy;
 use super::iptables_util::{apply_iptables_commands, IptablesRestoreCommand, OpenFailurePolicy};
-use super::{NetworkAddressPlan, NetworkError, Slot, HOST_VETH_PREFIX, MAX_SLOTS};
+use super::{
+    NetworkAddressPlan, NetworkError, SandboxNetworkPolicy, Slot, HOST_VETH_PREFIX, MAX_SLOTS,
+};
 
 const CONFLICT_SAMPLE_LIMIT: usize = 5;
 const ERR_SHUTTING_DOWN: &str = "Network manager is shutting down";
@@ -355,6 +357,79 @@ impl NetworkManager {
         }
 
         Ok(())
+    }
+
+    /// Wraps an allocated slot so that dropping it returns the slot to this
+    /// manager instead of only tearing down its namespace.
+    /// Allocate a network slot and apply `policy` to it.
+    ///
+    /// Both steps run on the blocking pool. When the warm slot pool is empty,
+    /// allocation builds a namespace, a veth pair and iptables rules through
+    /// blocking syscalls and child processes, which takes hundreds of
+    /// milliseconds under the rtnl lock on some kernels; a burst of such
+    /// allocations on the async workers stalls the whole runtime.
+    ///
+    /// On failure the slot is released here, so the caller only ever receives
+    /// a fully configured slot.
+    pub(crate) async fn allocate_configured(
+        &'static self,
+        policy: Option<SandboxNetworkPolicy>,
+    ) -> Result<Slot> {
+        tokio::task::spawn_blocking(move || {
+            let slot = self
+                .allocate_any()
+                .context("Failed to allocate network slot")?;
+            debug!(slot = slot.idx, "allocated network slot");
+            let mut lease = self.lease(slot);
+            lease
+                .slot_mut()
+                .set_egress_policy(policy.as_ref())
+                .context("Failed to configure sandbox egress policy")?;
+            Ok(lease.into_inner())
+        })
+        .await
+        .context("join network slot allocation")?
+    }
+
+    /// Apply `policy` to a slot the caller already owns, on the blocking pool.
+    ///
+    /// The slot always comes back, even when the policy fails: the caller may
+    /// run a process inside the slot's namespace and has to stop it before the
+    /// slot can be released. Across the task boundary the slot travels as a
+    /// [`SlotLease`], so a task that is discarded before it runs, panics, or
+    /// completes after the caller stopped awaiting returns the slot to the
+    /// manager instead of leaking its index.
+    pub(crate) async fn configure(
+        &'static self,
+        slot: Slot,
+        policy: Option<SandboxNetworkPolicy>,
+    ) -> (Slot, Result<()>) {
+        let mut lease = self.lease(slot);
+        let joined = tokio::task::spawn_blocking(move || {
+            let result = lease
+                .slot_mut()
+                .set_egress_policy(policy.as_ref())
+                .context("Failed to configure sandbox egress policy");
+            (lease, result)
+        })
+        .await;
+        match joined {
+            Ok((lease, result)) => (lease.into_inner(), result),
+            // The lease was dropped on the blocking pool and released the slot
+            // there, so there is nothing left to hand back: a panic in the
+            // policy step stays a panic.
+            Err(join_error) if join_error.is_panic() => {
+                std::panic::resume_unwind(join_error.into_panic())
+            }
+            Err(join_error) => panic!("egress policy task did not complete: {join_error}"),
+        }
+    }
+
+    fn lease(&self, slot: Slot) -> SlotLease<'_> {
+        SlotLease {
+            manager: self,
+            slot: Some(slot),
+        }
     }
 
     /// Release a network slot. If the pool has room the slot is cached warm for
@@ -735,6 +810,51 @@ fn run_command(command: &str, args: &[&str], capabilities: &'static [i32]) -> Op
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// An allocated [`Slot`] on its way between owners.
+///
+/// A bare `Slot` that is dropped (a panic, or a task result nobody awaited)
+/// tears down its namespace but leaves its index allocated in the manager, so
+/// that index is lost until the process restarts. A lease hands the slot back
+/// to the manager instead, which pools or cleans it up and frees the index.
+/// Call [`into_inner`](Self::into_inner) once the slot has a durable owner.
+struct SlotLease<'m> {
+    manager: &'m NetworkManager,
+    slot: Option<Slot>,
+}
+
+impl SlotLease<'_> {
+    /// The leased slot, for callers of [`Slot`] methods.
+    fn slot_mut(&mut self) -> &mut Slot {
+        self.slot
+            .as_mut()
+            .expect("lease holds its slot until into_inner")
+    }
+
+    /// Takes the slot out of the lease; the caller now owns its release.
+    fn into_inner(mut self) -> Slot {
+        self.slot
+            .take()
+            .expect("lease holds its slot until into_inner")
+    }
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let idx = slot.idx;
+            match self.manager.release(slot) {
+                Ok(()) => debug!(
+                    slot = idx,
+                    "network slot lease dropped, slot returned to the manager"
+                ),
+                Err(error) => {
+                    warn!(slot = idx, %error, "failed to return a leased network slot to the manager")
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,6 +1008,134 @@ mod tests {
         let slot2 = manager.allocate_slot(idx).unwrap();
         assert_eq!(slot2.idx, idx);
         drop(slot2);
+    }
+
+    #[test]
+    fn lease_drop_returns_slot_to_manager() {
+        let manager = manager_with_capacity(0);
+        let slot = manager.allocate_test_slot().unwrap();
+        let idx = slot.idx;
+
+        drop(manager.lease(slot));
+
+        // The index is free again, which a plain Slot drop would not achieve.
+        let again = manager
+            .allocate_slot(idx)
+            .expect("dropped lease frees the index");
+        drop(again);
+    }
+
+    /// A manager the blocking-pool tests can hand to `spawn_blocking`, which
+    /// needs `'static`.
+    fn leaked_manager() -> &'static NetworkManager {
+        Box::leak(Box::new(manager_with_capacity(0)))
+    }
+
+    fn index_is_free(manager: &NetworkManager, idx: u32) -> bool {
+        !manager.allocated.has(idx as usize)
+    }
+
+    #[test]
+    fn lease_returned_by_unobserved_blocking_task_frees_the_index() {
+        // The caller stopped awaiting the allocation task; its result, a lease,
+        // is dropped by the runtime when the task completes.
+        let manager = leaked_manager();
+        let slot = manager.allocate_test_slot().unwrap();
+        let idx = slot.idx;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+
+        let handle = runtime.spawn_blocking(move || {
+            gate_rx.recv().unwrap();
+            manager.lease(slot)
+        });
+        drop(handle);
+        gate_tx.send(()).unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
+                index_is_free(manager, idx)
+            }),
+            "slot {idx} stayed allocated after its lease was dropped unobserved"
+        );
+    }
+
+    #[test]
+    fn lease_in_cancelled_queued_blocking_task_frees_the_index() {
+        // The lease exists before the task is queued. The task is cancelled
+        // while the single blocking worker is still busy, so the closure never
+        // runs and the runtime drops it together with the lease.
+        let manager = leaked_manager();
+        let slot = manager.allocate_test_slot().unwrap();
+        let idx = slot.idx;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let _occupant = runtime.spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_in_task = Arc::clone(&ran);
+        let mut lease = manager.lease(slot);
+        let queued = runtime.spawn_blocking(move || {
+            ran_in_task.store(true, std::sync::atomic::Ordering::SeqCst);
+            lease.slot_mut().idx
+        });
+
+        queued.abort();
+        release_tx.send(()).unwrap();
+        let error = runtime.block_on(queued).unwrap_err();
+
+        assert!(
+            error.is_cancelled(),
+            "queued task should be cancelled, got {error}"
+        );
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the cancelled closure must not run"
+        );
+        assert!(
+            index_is_free(manager, idx),
+            "slot {idx} stayed allocated after its queued task was cancelled"
+        );
+    }
+
+    #[test]
+    fn lease_in_panicking_blocking_task_frees_the_index() {
+        let manager = leaked_manager();
+        let slot = manager.allocate_test_slot().unwrap();
+        let idx = slot.idx;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let lease = manager.lease(slot);
+
+        let result = runtime.block_on(runtime.spawn_blocking(move || {
+            let _lease = lease;
+            panic!("policy step failed hard");
+        }));
+
+        assert!(result.unwrap_err().is_panic());
+        assert!(
+            index_is_free(manager, idx),
+            "slot {idx} stayed allocated after the task panicked"
+        );
+    }
+
+    #[test]
+    fn lease_into_inner_keeps_slot_allocated() {
+        let manager = manager_with_capacity(0);
+        let slot = manager.allocate_test_slot().unwrap();
+        let idx = slot.idx;
+
+        let slot = manager.lease(slot).into_inner();
+
+        let err = manager.allocate_slot(idx).unwrap_err().to_string();
+        assert!(err.contains("already allocated"));
+        manager.release(slot).unwrap();
     }
 
     #[test]
